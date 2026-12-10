@@ -616,3 +616,36 @@ for f in \
   [ -f "$f" ] || { echo "!! 缺少 $f — 上游源克隆/同步失败，中止编译"; exit 1; }
 done
 echo "== 关键源码完整性检查通过 =="
+
+# ===== 移除 LEDE 默认自带的旧 ddns-scripts 全家桶（2026-12-10）=====
+# 背景: 仓库 .config 里只有 ddns-go 三项, 但 include/target.mk 的 DEFAULT_PACKAGES
+# 默认带 "ddns-scripts_aliyun ddns-scripts_dnspod luci-app-ddns", defconfig 会无条件
+# 把它们带进固件 —— 刷完后 LuCI 里会多出一个「动态 DNS」菜单和空实例, 与 ddns-go 并存。
+# 影响: 202612101344 版固件 manifest 实测含 luci-app-ddns / ddns-scripts /
+# ddns-scripts-services / ddns-scripts_aliyun / ddns-scripts_dnspod 五个包。
+# 处理: 只从默认包列表移除这三项; ddns-go / luci-app-ddns-go / 其 zh-cn i18n 保持不动。
+TARGET_MK="include/target.mk"
+if [ -f "$TARGET_MK" ]; then
+  awk '
+    /ddns-scripts_aliyun|ddns-scripts_dnspod|luci-app-ddns/ {
+      lead=""; if (match($0, /^[ \t]+/)) lead=substr($0,1,RLENGTH);
+      out="";
+      for (i=1;i<=NF;i++) {
+        if ($i=="ddns-scripts_aliyun" || $i=="ddns-scripts_dnspod" || $i=="luci-app-ddns") continue;
+        out = out (out==""?"":" ") $i;
+      }
+      print lead out; next
+    }
+    { print }
+  ' "$TARGET_MK" > "${TARGET_MK}.tmp" && mv "${TARGET_MK}.tmp" "$TARGET_MK"
+  for p in ddns-scripts_aliyun ddns-scripts_dnspod luci-app-ddns; do
+    if grep -qE "(^|[[:space:]])${p}([[:space:]]|$)" "$TARGET_MK"; then
+      echo "!! 旧 ddns 包 ${p} 仍残留在 ${TARGET_MK} — 中止编译"
+      exit 1
+    fi
+  done
+  echo "== 已从 DEFAULT_PACKAGES 移除旧 ddns（保留 ddns-go）=="
+else
+  echo "!! 找不到 ${TARGET_MK} — 中止编译"
+  exit 1
+fi
