@@ -1,0 +1,45 @@
+#!/bin/sh
+# 2026-12-16: 收紧防火墙默认入站策略, 并移除 firewall4 自带的 Allow-ISAKMP 放行。
+#
+# 背景(审计 SEC-18): 旧固件 firewall defaults.input=ACCEPT, 依赖 input_wan 的 reject
+# 兜底; 没有 zone 归属的接口会被默认放行。这里统一改为 DROP。
+# 另外 firewall4 默认配置带两条 WAN -> LAN 放行:
+#   Allow-IPSec-ESP (esp) 与 Allow-ISAKMP (udp/500 ACCEPT)
+# 本设备未启用 IPsec, 两条计数都是 0; 按需求只删除 Allow-ISAKMP, 保留 ESP 规则。
+#
+# 只按默认签名精确匹配; 用户自己改过字段的规则不碰。脚本可重复执行。
+[ -f /etc/config/firewall ] || exit 0
+
+changed=0
+
+if [ "$(uci -q get firewall.@defaults[0])" = "defaults" ]; then
+    if [ "$(uci -q get firewall.@defaults[0].input)" != "DROP" ]; then
+        if uci -q set firewall.@defaults[0].input='DROP'; then
+            changed=1
+        fi
+    fi
+else
+    logger -t firewall-defaults "未找到 firewall defaults 段, 跳过 input 策略"
+fi
+
+for s in $(uci -q show firewall | sed -n 's/^\(firewall\.[^=]*\)=rule$/\1/p'); do
+    [ "$(uci -q get "$s.name")" = "Allow-ISAKMP" ] || continue
+    [ "$(uci -q get "$s.src")" = "wan" ] || continue
+    [ "$(uci -q get "$s.dest")" = "lan" ] || continue
+    [ "$(uci -q get "$s.proto")" = "udp" ] || continue
+    [ "$(uci -q get "$s.dest_port")" = "500" ] || continue
+    [ "$(uci -q get "$s.target")" = "ACCEPT" ] || continue
+    if uci -q delete "$s"; then
+        changed=1
+        logger -t firewall-defaults "已移除默认 Allow-ISAKMP 规则 ($s)"
+    fi
+done
+
+if [ "$changed" = "1" ]; then
+    uci -q commit firewall
+    logger -t firewall-defaults "防火墙默认入站策略已设为 DROP, 并清理默认 Allow-ISAKMP"
+else
+    logger -t firewall-defaults "防火墙默认策略无需修改"
+fi
+
+exit 0

@@ -617,6 +617,98 @@ for f in \
 done
 echo "== 关键源码完整性检查通过 =="
 
+# ===== Intel 微码早期加载 (2026-12-16) =====
+# 背景: 内核走 late loading 时, 启动早期仍会暴露 RFDS 等微码修订; 需要 GRUB 阶段
+# 通过 initrd 提前加载。方案:
+#   1) intel-microcode 包用 iucode-tool 生成 earlyfw cpio, 安装到 /boot/intel-ucode.img
+#   2) x86 镜像 Build/combined 会把根文件系统的 /boot/ 复制进启动分区
+#   3) GRUB 正常启动项在 linux 后加 initrd /boot/intel-ucode.img, 并去掉 noinitrd
+# failsafe 启动项保持 noinitrd 不动。所有插入点都做断言, 上游结构变化就中止构建。
+MICROCODE_MK=package/firmware/intel-microcode/Makefile
+GRUB_PC_CFG=target/linux/x86/image/grub-pc.cfg
+GRUB_EFI_CFG=target/linux/x86/image/grub-efi.cfg
+IMAGE_MK=target/linux/x86/image/Makefile
+for f in "$MICROCODE_MK" "$GRUB_PC_CFG" "$GRUB_EFI_CFG" "$IMAGE_MK"; do
+    [ -f "$f" ] || { echo "!! 微码修复所需文件缺失: $f"; exit 1; }
+done
+grep -qE '(^|[[:space:]])intel-microcode([[:space:]]|$)' target/linux/x86/Makefile || {
+    echo "!! intel-microcode 不在 x86 默认包列表, 微码不会进固件"; exit 1; }
+grep -q 'STAGING_DIR_ROOT)/boot/' "$IMAGE_MK" || {
+    echo "!! x86 镜像不再复制根文件系统的 /boot/, 微码 earlyfw 不会进入启动分区"; exit 1; }
+
+# --- intel-microcode: 生成 earlyfw 并安装到 /boot ---
+if ! grep -qF -- '--write-earlyfw=$(PKG_BUILD_DIR)/intel-ucode.img' "$MICROCODE_MK"; then
+    awk '
+        { print }
+        /--write-firmware=.*intel-ucode-ipkg/ {
+            print "\t$(STAGING_DIR)/../host/bin/iucode_tool -q \\"
+            print "\t\t--write-earlyfw=$(PKG_BUILD_DIR)/intel-ucode.img $(PKG_BUILD_DIR)/$(MICROCODE).bin"
+            added = 1
+        }
+        END { exit(added ? 0 : 1) }
+    ' "$MICROCODE_MK" > "$MICROCODE_MK.tmp" || {
+        rm -f "$MICROCODE_MK.tmp"
+        echo "!! 未找到 intel-microcode 的 --write-firmware 命令(上游结构已变)"; exit 1; }
+    mv "$MICROCODE_MK.tmp" "$MICROCODE_MK"
+fi
+if ! grep -qF -- '$(INSTALL_DATA) $(PKG_BUILD_DIR)/intel-ucode.img $(1)/boot/intel-ucode.img' "$MICROCODE_MK"; then
+    awk '
+        { print }
+        /INSTALL_DATA.*intel-ucode-ipkg/ {
+            print "\t$(INSTALL_DIR) $(1)/boot"
+            print "\t$(INSTALL_DATA) $(PKG_BUILD_DIR)/intel-ucode.img $(1)/boot/intel-ucode.img"
+            added = 1
+        }
+        END { exit(added ? 0 : 1) }
+    ' "$MICROCODE_MK" > "$MICROCODE_MK.tmp" || {
+        rm -f "$MICROCODE_MK.tmp"
+        echo "!! 未找到 intel-microcode 的固件安装段(上游结构已变)"; exit 1; }
+    mv "$MICROCODE_MK.tmp" "$MICROCODE_MK"
+fi
+grep -qF -- '--write-earlyfw=$(PKG_BUILD_DIR)/intel-ucode.img' "$MICROCODE_MK" || {
+    echo "!! intel-microcode earlyfw 生成命令缺失"; exit 1; }
+grep -qF -- '$(INSTALL_DATA) $(PKG_BUILD_DIR)/intel-ucode.img $(1)/boot/intel-ucode.img' "$MICROCODE_MK" || {
+    echo "!! intel-microcode 的 /boot/intel-ucode.img 安装命令缺失"; exit 1; }
+
+# --- GRUB: 仅正常启动项加载 earlyfw; failsafe 保留 noinitrd ---
+patch_grub_ucode() {
+    local cfg="$1"
+    if grep -qF 'initrd /boot/intel-ucode.img' "$cfg"; then
+        return 0
+    fi
+    awk '
+        /^[[:space:]]*linux / {
+            linux_count++
+            if ($0 ~ /failsafe=true/) {
+                failsafe_count++
+            } else if (!patched) {
+                if ($0 !~ /[[:space:]]noinitrd([[:space:]]|$)/) { bad = 1 }
+                sub(/[[:space:]]+noinitrd([[:space:]]+|$)/, " ")
+                print
+                print "\tinitrd /boot/intel-ucode.img"
+                patched = 1
+                next
+            }
+        }
+        { print }
+        END {
+            if (bad || linux_count != 2 || failsafe_count != 1 || patched != 1) exit 1
+        }
+    ' "$cfg" > "$cfg.tmp" || {
+        rm -f "$cfg.tmp"
+        echo "!! GRUB 模板结构不符合预期(需要 2 个 linux 启动项且主项含 noinitrd): $cfg"; exit 1; }
+    mv "$cfg.tmp" "$cfg"
+}
+patch_grub_ucode "$GRUB_PC_CFG"
+patch_grub_ucode "$GRUB_EFI_CFG"
+for f in "$GRUB_PC_CFG" "$GRUB_EFI_CFG"; do
+    [ "$(grep -cF 'initrd /boot/intel-ucode.img' "$f")" -eq 1 ] || {
+        echo "!! $f 的 initrd 数量不是 1"; exit 1; }
+    [ "$(grep -cF 'noinitrd' "$f")" -eq 1 ] || {
+        echo "!! $f 的 noinitrd 不再只剩 failsafe 项"; exit 1; }
+done
+echo "== Intel 微码 early-initrd 修复完成: intel-ucode.img + GRUB initrd =="
+
 # ===== 移除 LEDE 默认自带的旧 ddns-scripts 全家桶（2026-12-10）=====
 # 背景: 仓库 .config 里只有 ddns-go 三项, 但 include/target.mk 的 DEFAULT_PACKAGES
 # 默认带 "ddns-scripts_aliyun ddns-scripts_dnspod luci-app-ddns", defconfig 会无条件
